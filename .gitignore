@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.token
+.env
+visa.db
+*.db
+leads.csv
