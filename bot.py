@@ -24,10 +24,11 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+from aiogram.types import (BufferedInputFile, LabeledPrice, PreCheckoutQuery, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
                            Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 from card import make_card
+from report import make_pdf
 from insights import INSIGHTS, allowed_from_ai, detect, pick
 from questions import (BASE, COUNTRIES, GROUP_CAP, GROUPS, HARD, HARD_CAP, QBY, QUESTIONS, REQUIRED,
                        VISA_FREE, DIAL, age_weight)
@@ -37,6 +38,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5")
 DB_PATH = os.getenv("DB_PATH", "visa.db")
+PDF_STARS = int(os.getenv("PDF_STARS", "10"))   # price of the PDF report in Telegram Stars
 
 CENTER, SCALE = 30, 35      # rule-score logistic mapping (tune with real outcomes)
 W_RULE = 0.6                # final = W_RULE * rules + (1 - W_RULE) * AI
@@ -112,6 +114,20 @@ UI = {
         "ru": "Это оценка. Окончательное решение принимает консульство.",
         "en": "This is an estimate. The final decision is made by the consulate.",
     },
+    "pdf_btn": {"hy": "📄 PDF հաշվետվություն — {n} ⭐", "ru": "📄 PDF-отчёт — {n} ⭐", "en": "📄 PDF report — {n} ⭐"},
+    "pdf_get": {"hy": "📄 Ստանալ PDF-ը (արդեն վճարված է)", "ru": "📄 Получить PDF (уже оплачено)", "en": "📄 Get the PDF (already paid)"},
+    "pdf_title": {"hy": "PDF հաշվետվություն", "ru": "PDF-отчёт", "en": "PDF report"},
+    "pdf_desc": {
+        "hy": "Գեղեցիկ PDF՝ ձեր տոկոսով, ուժեղ կողմերով, ռիսկերով, խորհուրդներով և փաստաթղթերի ստուգացուցակով։ Պահեք հեռախոսում։",
+        "ru": "Красивый PDF с вашим процентом, сильными сторонами, рисками, советами и чек-листом документов. Сохраните в телефоне.",
+        "en": "A nicely designed PDF with your percentage, strengths, risks, advice and a document checklist. Keep it on your phone.",
+    },
+    "pdf_thanks": {"hy": "Շնորհակալություն։ Ահա ձեր հաշվետվությունը 👇", "ru": "Спасибо! Вот ваш отчёт 👇", "en": "Thank you! Here is your report 👇"},
+    "pdf_fail": {
+        "hy": "Վճարումը ստացվեց, բայց PDF-ը չստացվեց ստեղծել։ Գրեք բոտի տիրոջը, գումարը կվերադարձվի։",
+        "ru": "Оплата получена, но PDF создать не удалось. Напишите владельцу бота, деньги вернут.",
+        "en": "Payment received, but the PDF could not be created. Contact the bot owner for a refund.",
+    },
     "again": {"hy": "Սկսել նորից", "ru": "Начать заново", "en": "Start over"},
     "deleted": {"hy": "Ձեր տվյալները ջնջված են։ Նորից սկսելու համար՝ /start։", "ru": "Ваши данные удалены. Чтобы начать заново: /start.", "en": "Your data has been deleted. Start again with /start."},
     "visafree": {
@@ -132,6 +148,9 @@ CREATE TABLE IF NOT EXISTS results(
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, country TEXT, pct INTEGER,
   answers_json TEXT, explanation TEXT, created_at INTEGER,
   outcome TEXT);  -- 'approved' / 'refused' / NULL: filled in later, used for training
+CREATE TABLE IF NOT EXISTS payments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, result_id INTEGER, stars INTEGER,
+  charge_id TEXT, created_at INTEGER);
 """
 )
 
@@ -611,6 +630,7 @@ async def finish(bot, chat_id, uid, lang, ans, texts, edit):
         (uid, country_code(ans), res["final"], json.dumps({"ans": ans, "texts": texts}, ensure_ascii=False),
          None, int(time.time()), res["rule"], ai["ai_score"] if ai else None,
          json.dumps({"risks": res["risks"], "strengths": res["strengths"]}) if ai else None))
+    rid = db.execute("SELECT MAX(id) FROM results WHERE user_id=?", (uid,)).fetchone()[0]
     db.commit()
     if thinking:
         try:
@@ -630,7 +650,68 @@ async def finish(bot, chat_id, uid, lang, ans, texts, edit):
         foot.append(f"<i>{UI['web_used'][lang]}</i>")
     foot.append(f"<i>{UI['disclaimer'][lang]}</i>")
     body = "\n\n".join(p for p in parts + foot if p)
-    await bot.send_message(chat_id, body, reply_markup=kb([[btn(UI["again"][lang], "go")]]))
+    await bot.send_message(chat_id, body, reply_markup=kb([[btn(UI["pdf_btn"][lang].format(n=PDF_STARS), f"pdf:{rid}")],
+                                                                [btn(UI["again"][lang], "go")]]))
+
+
+def paid(uid, rid):
+    return db.execute("SELECT 1 FROM payments WHERE user_id=? AND result_id=?", (uid, rid)).fetchone() is not None
+
+
+def build_pdf(uid, rid, lang):
+    row = db.execute("SELECT pct, rule_pct, ai_pct, ai_json FROM results WHERE id=? AND user_id=?", (rid, uid)).fetchone()
+    if not row:
+        return None
+    pct, rule, ai, aj = row
+    ids = json.loads(aj) if aj else {"risks": [], "strengths": []}
+    li = LI[lang]
+    u = get_user(uid)
+    name = " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or None
+    return make_pdf(lang, pct, rule, ai,
+                    [INSIGHTS[i][2][li] for i in ids["strengths"] if i in INSIGHTS],
+                    [INSIGHTS[i][2][li] for i in ids["risks"] if i in INSIGHTS],
+                    [INSIGHTS[i][3][li] for i in ids["risks"] if i in INSIGHTS and INSIGHTS[i][3]], name)
+
+
+@dp.callback_query(F.data.startswith("pdf:"))
+async def on_pdf(cb: CallbackQuery):
+    uid = cb.from_user.id
+    lang = get_user(uid).get("lang") or "en"
+    rid = int(cb.data.split(":")[1])
+    await cb.answer()
+    if paid(uid, rid):   # already paid: just send it again
+        data = build_pdf(uid, rid, lang)
+        if data:
+            await cb.bot.send_document(cb.message.chat.id, BufferedInputFile(data, "visa-chance-report.pdf"))
+        return
+    await cb.bot.send_invoice(cb.message.chat.id, title=UI["pdf_title"][lang], description=UI["pdf_desc"][lang],
+                              payload=f"pdf:{rid}", currency="XTR", provider_token="",
+                              prices=[LabeledPrice(label=UI["pdf_title"][lang], amount=PDF_STARS)])
+
+
+@dp.pre_checkout_query()
+async def on_pre_checkout(q: PreCheckoutQuery):
+    ok = q.invoice_payload.startswith("pdf:") and q.total_amount == PDF_STARS
+    await q.answer(ok=ok, error_message=None if ok else "Invalid order")
+
+
+@dp.message(F.successful_payment)
+async def on_paid(m: Message):
+    uid, sp = m.from_user.id, m.successful_payment
+    lang = get_user(uid).get("lang") or "en"
+    rid = int(sp.invoice_payload.split(":")[1])
+    db.execute("INSERT INTO payments(user_id,result_id,stars,charge_id,created_at) VALUES(?,?,?,?,?)",
+               (uid, rid, sp.total_amount, sp.telegram_payment_charge_id, int(time.time())))
+    db.commit()
+    try:
+        data = build_pdf(uid, rid, lang)
+        if not data:
+            raise ValueError("result not found")
+        await m.answer(UI["pdf_thanks"][lang])
+        await m.bot.send_document(m.chat.id, BufferedInputFile(data, "visa-chance-report.pdf"))
+    except Exception:
+        logging.exception("PDF failed for charge %s", sp.telegram_payment_charge_id)
+        await m.answer(UI["pdf_fail"][lang])
 
 
 async def main():
